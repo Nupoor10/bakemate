@@ -874,6 +874,8 @@ private fun Unwind(s: BakeState, sensor: SensorState, model: BakeViewModel, sens
                     fontWeight = FontWeight.Bold, fontSize = 23.sp)
                 Text("Center your face in the camera view, keep your face and upper chest in frame, and place your phone steadily at eye level. You can begin while the live breathing signal connects.",
                     color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
+                Text("Camera stays on during your breathing session to measure and display your breathing waveform. The live camera preview will be hidden.",
+                    color = Brown, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
                 Text(unwindSignalMessage(sensor, reading),
                     color = if (reading.quality == BreathingQuality.LOST) Clay else Muted, fontSize = 12.sp)
                 if (sensor.failed) Action("Retry camera", sensors::retry, secondary = true)

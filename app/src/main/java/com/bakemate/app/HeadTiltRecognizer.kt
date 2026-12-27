@@ -53,16 +53,15 @@ class HeadTiltRecognizer(private val onTilt: (Boolean) -> Unit) {
         lastCommand = null
     }
 
-    /** Clear an in-flight gesture while retaining completed user calibration. */
+    /** Clear gesture state and require a fresh center calibration after signal loss. */
     fun signalLost() {
         lastTime = null
         since = null
         candidate = 0
         latched = false
-        if (phase != TiltPhase.READY) {
-            phase = TiltPhase.CENTER
-            centerSamples.clear()
-        }
+        phase = TiltPhase.CENTER
+        centerSamples.clear()
+        rightSign = 0
     }
 
     private fun held(key: Int, now: Long, duration: Long): Boolean {

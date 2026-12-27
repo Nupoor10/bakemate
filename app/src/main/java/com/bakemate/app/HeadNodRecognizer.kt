@@ -51,10 +51,9 @@ class HeadNodRecognizer(private val onNod: () -> Unit) {
     fun signalLost() {
         lastTime = null
         clearMotion()
-        if (baseline == null) {
-            calibrationAt = null
-            samples.clear()
-        }
+        baseline = null
+        calibrationAt = null
+        samples.clear()
     }
 
     private fun clearMotion() {
