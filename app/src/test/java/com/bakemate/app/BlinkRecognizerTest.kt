@@ -6,7 +6,7 @@ import org.junit.Test
 class BlinkRecognizerTest {
     @Test fun doubleBlinkReadsOnce() {
         val commands = mutableListOf<String>()
-        val recognizer = BlinkRecognizer { commands.add(it) }
+        val recognizer = BlinkRecognizer(command = { commands.add(it) })
         recognizer.sample(true, 1000)
         recognizer.sample(false, 1150)
         recognizer.sample(true, 1400)
@@ -18,7 +18,7 @@ class BlinkRecognizerTest {
 
     @Test fun sustainedBlinkTogglesTimer() {
         val commands = mutableListOf<String>()
-        val recognizer = BlinkRecognizer { commands.add(it) }
+        val recognizer = BlinkRecognizer(command = { commands.add(it) })
         recognizer.sample(true, 1000)
         recognizer.sample(false, 2100)
         assertEquals(listOf("timer"), commands)
@@ -26,7 +26,7 @@ class BlinkRecognizerTest {
 
     @Test fun isolatedBlinkAndResetDoNotTrigger() {
         val commands = mutableListOf<String>()
-        val recognizer = BlinkRecognizer { commands.add(it) }
+        val recognizer = BlinkRecognizer(command = { commands.add(it) })
         recognizer.sample(true, 1000)
         recognizer.sample(false, 1150)
         recognizer.reset()
@@ -37,7 +37,7 @@ class BlinkRecognizerTest {
 
     @Test fun shortDetectedPulsesAreIgnored() {
         val commands = mutableListOf<String>()
-        val recognizer = BlinkRecognizer { commands.add(it) }
+        val recognizer = BlinkRecognizer(command = { commands.add(it) })
         recognizer.sample(true, 1000)
         recognizer.sample(false, 1033)
         recognizer.sample(true, 1250)
@@ -47,7 +47,7 @@ class BlinkRecognizerTest {
 
     @Test fun deliberateDoubleBlinkStillReads() {
         val commands = mutableListOf<String>()
-        val recognizer = BlinkRecognizer { commands.add(it) }
+        val recognizer = BlinkRecognizer(command = { commands.add(it) })
         recognizer.sample(true, 1000)
         recognizer.sample(false, 1100)
         recognizer.sample(true, 1300)

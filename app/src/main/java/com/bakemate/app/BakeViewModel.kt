@@ -17,6 +17,8 @@ import kotlinx.coroutines.launch
 import java.io.Serializable
 import java.util.UUID
 
+const val BREATHING_SESSION_DURATION_MS = 180_000L
+
 data class RecipeStep(val title: String, val instruction: String, val seconds: Int = 0)
 data class Recipe(
     val name: String, val description: String, val servings: String, val pan: String,
@@ -188,9 +190,18 @@ class BakeViewModel(application: Application) : AndroidViewModel(application) {
                         } else timer
                     }
                     val finished = s.timers.any { !it.completed && it.endsAtEpochMs != null && it.endsAtEpochMs <= now }
+                    val breathingElapsed = if (s.breathingStarted)
+                        (elapsed - breathingStart).coerceAtLeast(0) else s.breathingElapsedMs
+                    val breathingFinished = s.breathingStarted &&
+                        breathingElapsed >= BREATHING_SESSION_DURATION_MS
                     s.copy(timers = timers, nowEpochMs = now,
-                        breathingElapsedMs = if (s.breathingStarted)
-                            (elapsed - breathingStart).coerceAtLeast(0) else s.breathingElapsedMs,
+                        screen = if (breathingFinished && s.breathingSessionStarted) Screen.SUMMARY else s.screen,
+                        breathingStarted = s.breathingStarted && !breathingFinished,
+                        breathingElapsedMs = if (s.breathingSessionStarted)
+                            breathingElapsed.coerceAtMost(BREATHING_SESSION_DURATION_MS) else s.breathingElapsedMs,
+                        breathingSummary = s.breathingSummary || breathingFinished && s.breathingSessionStarted,
+                        breathingSessions = s.breathingSessions +
+                            if (breathingFinished && s.breathingSessionStarted) 1 else 0,
                         message = if (finished && s.screen == Screen.BAKE) "Timer finished" else s.message)
                 }
                 delay(500)
@@ -279,8 +290,26 @@ class BakeViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun resumeBaking() {
         mutable.update { s ->
-            if (s.screen == Screen.RECIPE_DETAIL && s.detailFromBake)
-                s.copy(screen = Screen.BAKE, detailFromBake = false, message = "") else s
+            when {
+                s.screen == Screen.RECIPE_DETAIL && s.detailFromBake ->
+                    s.copy(screen = Screen.BAKE, detailFromBake = false, message = "")
+                s.screen == Screen.UNWIND && s.unwindFromBake -> {
+                    val elapsed = if (s.breathingStarted)
+                        (SystemClock.elapsedRealtime() - breathingStart).coerceAtLeast(0)
+                    else s.breathingElapsedMs
+                    s.copy(screen = Screen.BAKE, breathingStarted = false, breathingSessionStarted = false,
+                        breathingElapsedMs = elapsed.coerceAtMost(BREATHING_SESSION_DURATION_MS),
+                        breathingSummary = false, message = "")
+                }
+                else -> s
+            }
+        }
+    }
+    fun toggleBakeUnwind() {
+        when (state.value.screen) {
+            Screen.BAKE -> unwind()
+            Screen.UNWIND -> resumeBaking()
+            else -> Unit
         }
     }
     fun next() {
@@ -348,25 +377,34 @@ class BakeViewModel(application: Application) : AndroidViewModel(application) {
             breathingHadSignal = false, breathingSummary = false, message = "") }
     }
     fun beginBreathing() {
-        breathingStart = SystemClock.elapsedRealtime() - state.value.breathingElapsedMs
+        val current = state.value
+        if (current.screen != Screen.UNWIND || current.breathingElapsedMs >= BREATHING_SESSION_DURATION_MS) return
+        breathingStart = SystemClock.elapsedRealtime() - current.breathingElapsedMs
         mutable.update { it.copy(breathingStarted = true, breathingSessionStarted = true) }
     }
     fun pauseBreathing() {
         val now = SystemClock.elapsedRealtime()
-        mutable.update { if (it.breathingStarted) it.copy(breathingStarted = false,
-            breathingElapsedMs = (now - breathingStart).coerceAtLeast(0)) else it }
+        val elapsed = (now - breathingStart).coerceAtLeast(0)
+        if (state.value.breathingStarted && elapsed >= BREATHING_SESSION_DURATION_MS) {
+            finishBreak()
+        } else mutable.update { if (it.breathingStarted) it.copy(breathingStarted = false,
+            breathingElapsedMs = elapsed.coerceAtMost(BREATHING_SESSION_DURATION_MS)) else it }
     }
     fun noteBreathingSignal() {
         mutable.update { if (it.screen == Screen.UNWIND && it.breathingStarted)
             it.copy(breathingHadSignal = true) else it }
     }
-    fun standaloneUnwind() { mutable.update { it.copy(screen = Screen.UNWIND, unwindFromBake = false) } }
+    fun standaloneUnwind() {
+        mutable.update { it.copy(screen = Screen.UNWIND, unwindFromBake = false,
+            breathingStarted = false, breathingSessionStarted = false, breathingElapsedMs = 0,
+            breathingHadSignal = false, breathingSummary = false) }
+    }
     fun finishBreak() {
         val elapsed = if (state.value.breathingStarted) (SystemClock.elapsedRealtime() - breathingStart).coerceAtLeast(0)
             else state.value.breathingElapsedMs
         mutable.update { it.copy(screen = if (it.breathingSessionStarted) Screen.SUMMARY
                 else if (it.unwindFromBake) Screen.BAKE else Screen.HOME,
-            breathingStarted = false, breathingElapsedMs = elapsed,
+            breathingStarted = false, breathingElapsedMs = elapsed.coerceAtMost(BREATHING_SESSION_DURATION_MS),
             breathingSummary = it.breathingSessionStarted,
             breathingSessions = it.breathingSessions + if (it.breathingSessionStarted) 1 else 0, message = "") }
     }

@@ -31,9 +31,8 @@ data class SensorState(
     val tiltEnabled: Boolean = false,
     val tiltReady: Boolean = false,
     val tiltHint: String = "Head tilt is off",
-    val voiceTriggerCount: Int = 0,
     val voiceCommandTriggerCount: Int = 0,
-    val voiceHint: String = "Long wink to read the current step aloud."
+    val voiceHint: String = "Voice commands are temporarily on hold."
 )
 
 /** Converts binary blink samples into deliberate commands. */
@@ -62,12 +61,12 @@ class BlinkRecognizer(
                 firstRelease = null
                 lastCommand = now
                 command("timer")
-            } else if (duration in 0..450 && allowDoubleBlink) {
+            } else if (duration in 80..450 && allowDoubleBlink) {
                 val previous = firstRelease
                 if (previous != null && start - previous in 80..500) {
                     firstRelease = null
                     lastCommand = now
-                    command("voice")
+                    command("read")
                 } else firstRelease = now
             } else firstRelease = null
         }
@@ -171,17 +170,15 @@ class SmartSpectraController(
         onCommand(if (right) "next" else "previous")
     }
     private val recognizer = BlinkRecognizer(command = { command ->
-        if (command == "voice") {
-            mutable.update { it.copy(voiceCommandTriggerCount = it.voiceCommandTriggerCount + 1,
-                detectedGesture = "Double blink detected") }
-        } else {
-            mutable.update { it.copy(detectedGesture = "Blink hold detected", gestureHint = "Blink hold detected") }
-            onCommand(command)
-        }
+        mutable.update { it.copy(
+            detectedGesture = if (command == "timer") "Blink hold detected" else "Double blink detected",
+            gestureHint = if (command == "timer") "Blink hold detected" else "Double blink detected"
+        ) }
+        onCommand(command)
     }, allowDoubleBlink = true)
     private val winkRecognizer = WinkRecognizer {
-        mutable.update { it.copy(voiceTriggerCount = it.voiceTriggerCount + 1,
-            detectedGesture = "Long wink detected.") }
+        mutable.update { it.copy(detectedGesture = "Long wink detected.") }
+        onCommand("toggleBakeUnwind")
     }
 
     init {
@@ -249,7 +246,7 @@ class SmartSpectraController(
                                                 openEyeRatios = medianRight to medianLeft
                                                 openEyeRatio = (medianRight + medianLeft) / 2f
                                                 mutable.update { it.copy(calibrated = true, calibrating = false,
-                                                    gestureHint = "Eyes ready. Continue with the head tilt check. Double blink to start voice commands.") }
+                                                    gestureHint = "Eyes ready. Continue with the head tilt check. Double blink reads or stops reading; long wink switches to Unwind.") }
                                             } else {
                                                 mutable.update { it.copy(calibrating = false,
                                                     gestureHint = "Calibration failed. Face the camera and try again.") }
@@ -273,6 +270,15 @@ class SmartSpectraController(
                         it.copy(gestureHint = "Calibrate eyes before using gestures.")
                     }
                 } else if (active == Screen.UNWIND) {
+                    metrics.face.landmarksList.forEach { sample ->
+                        if (sample.timestamp > lastLandmarkTimestamp) {
+                            lastLandmarkTimestamp = sample.timestamp
+                            if (sample.reset) winkRecognizer.reset()
+                            else eyeAspectRatios(sample.valueList)?.let { ratios ->
+                                openEyeRatios?.let { winkRecognizer.sample(ratios.first, ratios.second, it, sample.timestamp / 1000) }
+                            }
+                        }
+                    }
                     val samples = metrics.breathing.upperTraceList.map { TraceSample(it.timestamp, it.value, it.stable) }
                     val rates = metrics.breathing.rateList.map {
                         RateSample(it.timestamp, it.value, it.stable && it.confidence > 0f)
@@ -384,13 +390,13 @@ class SmartSpectraController(
                     mutable.value = SensorState(calibrated = openEyeRatio != null, tiltEnabled = tiltEnabled,
                         tiltReady = tiltRecognizer.phase == TiltPhase.READY,
                         tiltHint = if (tiltEnabled) tiltHint(tiltRecognizer.phase) else "Head tilt is off",
-                        voiceHint = "Long wink to read the current step aloud.")
+                        voiceHint = "Voice commands are temporarily on hold.")
                 }
                 if (desired != null && view != null && active == null) {
                     mutable.value = SensorState(status = "Starting camera", calibrated = openEyeRatio != null,
                         tiltEnabled = tiltEnabled, tiltReady = tiltRecognizer.phase == TiltPhase.READY,
                         tiltHint = if (tiltEnabled) tiltHint(tiltRecognizer.phase) else "Head tilt is off",
-                        voiceHint = "Long wink to read the current step aloud.")
+                        voiceHint = "Voice commands are temporarily on hold.")
                     try {
                         sdk.config.apiKey = BuildConfig.SMARTSPECTRA_API_KEY
                         sdk.config.imageOutputEnabled = false
@@ -398,8 +404,8 @@ class SmartSpectraController(
                         sdk.useCamera(CameraSelection.Front)
                         sdk.config.previewSurfaceProvider = view.surfaceProvider
                         sdk.config.requestedMetrics = if (desired == Screen.BAKE)
-                        listOf(MetricType.FACE_LANDMARKS)
-                        else SmartSpectraConfig.breathingMetrics
+                            listOf(MetricType.FACE_LANDMARKS)
+                        else SmartSpectraConfig.breathingMetrics + MetricType.FACE_LANDMARKS
                         active = desired
                         activePreview = view
                         sdk.start()

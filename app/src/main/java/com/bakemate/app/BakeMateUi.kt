@@ -2,7 +2,12 @@ package com.bakemate.app
 
 import android.os.Build
 import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
@@ -27,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -42,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlin.math.PI
@@ -66,11 +73,6 @@ fun BakeMateApp(s: BakeState, sensor: SensorState, model: BakeViewModel, sensors
     val context = LocalContext.current
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) voiceCommands.toggleWindow() else voiceCommands.permissionDenied()
-    }
-    LaunchedEffect(sensor.voiceTriggerCount) {
-        if (sensor.voiceTriggerCount > 0) {
-            toggleRead()
-        }
     }
     LaunchedEffect(sensor.voiceCommandTriggerCount) {
         if (sensor.voiceCommandTriggerCount > 0) {
@@ -272,18 +274,35 @@ private fun Calibration(s: BakeState, sensor: SensorState, model: BakeViewModel,
     val context = LocalContext.current
     var permissionRefresh by remember { mutableIntStateOf(0) }
     val cameraGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    val microphoneGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val notificationPermissionGranted = Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    val timerChannelEnabled = Build.VERSION.SDK_INT < 26 ||
+        context.getSystemService(NotificationManager::class.java)
+            .getNotificationChannel(TimerAlarmReceiver.CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
+    val notificationsEnabled = notificationPermissionGranted &&
+        NotificationManagerCompat.from(context).areNotificationsEnabled() && timerChannelEnabled
+    val exactAlarmsAllowed = Build.VERSION.SDK_INT < 31 ||
+        context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+    val permissionsToRequest = buildList {
+        if (!cameraGranted) add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 33 && !notificationPermissionGranted)
+            add(Manifest.permission.POST_NOTIFICATIONS)
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permissionRefresh++
     }
+    val exactAlarmLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        permissionRefresh++
+    }
     LaunchedEffect(Unit) {
-        if (!cameraGranted || !microphoneGranted) {
+        if (permissionsToRequest.isNotEmpty()) {
             delay(500)
-            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+            permissionLauncher.launch(permissionsToRequest.toTypedArray())
         }
     }
-    LaunchedEffect(permissionRefresh, cameraGranted) {
-        if (cameraGranted && BuildConfig.SMARTSPECTRA_API_KEY.isNotBlank()) sensors.calibrate()
+    LaunchedEffect(permissionRefresh, cameraGranted, sensor.calibrated, sensor.calibrating) {
+        if (cameraGranted && BuildConfig.SMARTSPECTRA_API_KEY.isNotBlank() &&
+            !sensor.calibrated && !sensor.calibrating) sensors.calibrate()
     }
     LaunchedEffect(sensor.calibrated) {
         if (sensor.calibrated) sensors.setTiltEnabled(true)
@@ -311,9 +330,45 @@ private fun Calibration(s: BakeState, sensor: SensorState, model: BakeViewModel,
             "Camera gestures aren’t configured on this build. You can continue with buttons."
         else "Camera access is needed for gesture calibration. You can continue with buttons.",
             color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
-        if (!cameraGranted || !microphoneGranted) Action("Allow camera and microphone", onClick = {
-            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        if (!cameraGranted) Action("Allow camera", onClick = {
+            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
         })
+    }
+    Panel {
+        Text("Timer notifications", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text(when {
+            !notificationPermissionGranted -> "Allow notifications so BakeMate can alert you when a timer finishes."
+            !notificationsEnabled -> "Timer notifications are disabled in Android settings."
+            else -> "Timer-finished alerts are enabled."
+        }, color = if (notificationsEnabled) Sage else Muted, fontSize = 14.sp, lineHeight = 20.sp)
+        if (Build.VERSION.SDK_INT >= 33 && !notificationPermissionGranted) {
+            Action("Allow notifications", onClick = {
+                permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            }, secondary = true)
+            Action("Open notification settings", onClick = {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                }
+                context.startActivity(intent)
+            }, secondary = true)
+        } else if (!notificationsEnabled) {
+            Action("Open notification settings", onClick = {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                }
+                context.startActivity(intent)
+            }, secondary = true)
+        }
+        if (!exactAlarmsAllowed) {
+            Text("Allow alarms and reminders for the most reliable timer delivery. Without access, Android may delay alerts.",
+                color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+            Action("Allow precise timer alarms", onClick = {
+                val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                }
+                exactAlarmLauncher.launch(intent)
+            }, secondary = true)
+        }
     }
     Action(if (s.resumingSession) "Continue baking" else "Start baking", model::startBaking,
         enabled = sensor.calibrated && sensor.tiltReady && !sensor.failed)
@@ -324,36 +379,46 @@ private fun Calibration(s: BakeState, sensor: SensorState, model: BakeViewModel,
 
 @Composable
 private fun Help(model: BakeViewModel) {
-    Heading("Quick guide", "Hands-free controls", "Calibrate once before cooking. You can always use the on-screen buttons.")
+    Heading("Quick guide", "Using BakeMate", "Prepare a recipe, follow the gestures, and take a timed breathing break. On-screen controls are always available.")
     Panel {
-        Text("Head tilt right", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Move your head toward your right shoulder to go to the next recipe step. Return to center between tilts.",
-            color = Muted, fontSize = 14.sp)
+        Text("Choose a recipe", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Open My recipes, choose a recipe, then review its ingredients, equipment, and prep checklist before starting. If items are unchecked, you can review the list or choose Start anyway. A saved bake can be resumed from Home.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
     }
     Panel {
-        Text("Head tilt left", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Tilt toward your left shoulder to go back one step, then return to center.",
-            color = Muted, fontSize = 14.sp)
+        Text("Set up gestures", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Before hands-free baking, allow camera access and complete the eye and head-tilt checks. Face the camera with both eyes open during eye calibration, then follow the on-screen prompts. If camera sensing is unavailable, use the on-screen buttons.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
     }
     Panel {
-        Text("Blink hold", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Close both eyes for about one second and release to start or pause the timer for the current step.",
-            color = Muted, fontSize = 14.sp)
+        Text("Head tilts · baking steps", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Tilt toward your right shoulder to advance one step, or toward your left shoulder to go back. Return your head to center between tilts.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
     }
     Panel {
-        Text("Long wink", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Hold one eye closed for about a second to read the current recipe step aloud. Wink again to stop.",
-            color = Muted, fontSize = 13.sp)
+        Text("Blink hold · step timer", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("While baking, close both eyes for about one second and release to start or pause the current step’s suggested timer. Use the on-screen timer controls for other timers.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
     }
     Panel {
-        Text("Voice commands", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Blink both eyes twice quickly to start or stop listening. Say “checklist” or “baking”.",
-            color = Muted, fontSize = 14.sp)
+        Text("Double blink · read aloud", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("While baking, blink both eyes twice quickly to read the current step aloud. Double blink again to stop reading.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
+    }
+    Panel {
+        Text("Long wink · Bake & Unwind", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Hold one eye closed while keeping the other open to switch from an active bake to Unwind. Wink again during Unwind to return to the same baking step. If you opened Unwind from Home, use Back to leave it.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
+    }
+    Panel {
+        Text("Unwind · three-minute session", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Before starting, center your face in the camera preview, keep your face and upper chest in frame, and place your phone steadily at eye level. Press Start when positioned. Live breathing readings may take time to load; you can begin while they connect. The camera preview is hidden during the session. Pause or resume, finish early, or let the session end and show its summary after three minutes.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
     }
     Panel {
         Text("Timers", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Use the timer suggested for a timed recipe step. Open All timers to add another labeled timer for a task such as icing.",
-            color = Muted, fontSize = 14.sp)
+        Text("Timed recipe steps have suggested timers. Open All timers to add a labeled kitchen timer, then pause, resume, or remove it with the on-screen controls. Timer alerts may require notification permission.",
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
     }
     Action("Back", model::back, secondary = true)
 }
@@ -465,11 +530,76 @@ private fun formatRecipeTime(minutes: Int): String {
 }
 
 @Composable
-private fun RecipeMetric(label: String, value: String, tint: Color, modifier: Modifier = Modifier) {
-    Column(modifier.clip(RoundedCornerShape(14.dp)).background(tint).padding(horizontal = 11.dp, vertical = 9.dp),
+private fun RecipeMetric(label: String, value: String, tint: Color, icon: RecipeMetricIcon,
+                         modifier: Modifier = Modifier) {
+    Column(modifier.clip(RoundedCornerShape(14.dp)).background(tint).padding(horizontal = 9.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Text(label.uppercase(), color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = .7.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            RecipeMetricIconView(icon, Modifier.size(13.dp))
+            Text(label.uppercase(), color = Muted, fontSize = 9.sp,
+                fontWeight = FontWeight.Bold, letterSpacing = .7.sp, maxLines = 1)
+        }
         Text(value, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, lineHeight = 16.sp)
+    }
+}
+
+private enum class RecipeMetricIcon { CLOCK, OVEN, YIELD, CALORIES }
+
+@Composable
+private fun RecipeMetricIconView(icon: RecipeMetricIcon, modifier: Modifier = Modifier, color: Color = Brown) {
+    Canvas(modifier) {
+        val width = size.width
+        val height = size.height
+        val strokeWidth = size.minDimension * .09f
+        val stroke = Stroke(strokeWidth)
+        when (icon) {
+            RecipeMetricIcon.CLOCK -> {
+                drawCircle(color, radius = size.minDimension * .4f, style = stroke)
+                drawLine(color, Offset(width * .5f, height * .5f), Offset(width * .5f, height * .25f), strokeWidth)
+                drawLine(color, Offset(width * .5f, height * .5f), Offset(width * .7f, height * .6f), strokeWidth)
+            }
+            RecipeMetricIcon.OVEN -> {
+                drawRect(color, Offset(width * .12f, height * .12f), Size(width * .76f, height * .76f), style = stroke)
+                drawCircle(color, radius = strokeWidth, center = Offset(width * .32f, height * .29f))
+                drawCircle(color, radius = strokeWidth, center = Offset(width * .5f, height * .29f))
+                drawCircle(color, radius = strokeWidth, center = Offset(width * .68f, height * .29f))
+                drawLine(color, Offset(width * .25f, height * .48f), Offset(width * .75f, height * .48f), strokeWidth)
+                drawLine(color, Offset(width * .25f, height * .7f), Offset(width * .75f, height * .7f), strokeWidth)
+            }
+            RecipeMetricIcon.YIELD -> {
+                val cake = Path().apply {
+                    moveTo(width * .12f, height * .38f)
+                    lineTo(width * .68f, height * .38f)
+                    lineTo(width * .9f, height * .2f)
+                    lineTo(width * .34f, height * .2f)
+                    close()
+                    moveTo(width * .12f, height * .38f)
+                    lineTo(width * .12f, height * .78f)
+                    lineTo(width * .68f, height * .78f)
+                    lineTo(width * .68f, height * .38f)
+                    moveTo(width * .68f, height * .38f)
+                    lineTo(width * .9f, height * .2f)
+                    lineTo(width * .9f, height * .6f)
+                    lineTo(width * .68f, height * .78f)
+                }
+                drawPath(cake, color, style = stroke)
+                drawLine(color, Offset(width * .12f, height * .57f),
+                    Offset(width * .68f, height * .57f), strokeWidth)
+            }
+            RecipeMetricIcon.CALORIES -> {
+                val flame = Path().apply {
+                    moveTo(width * .52f, height * .08f)
+                    cubicTo(width * .56f, height * .34f, width * .9f, height * .42f, width * .82f, height * .7f)
+                    quadraticTo(width * .75f, height * .96f, width * .5f, height * .94f)
+                    quadraticTo(width * .19f, height * .92f, width * .18f, height * .65f)
+                    cubicTo(width * .17f, height * .43f, width * .4f, height * .34f, width * .43f, height * .17f)
+                    quadraticTo(width * .58f, height * .37f, width * .57f, height * .53f)
+                    quadraticTo(width * .72f, height * .37f, width * .52f, height * .08f)
+                    close()
+                }
+                drawPath(flame, color)
+            }
+        }
     }
 }
 
@@ -491,14 +621,27 @@ private fun RecipeList(model: BakeViewModel) {
                 Text(recipe.description, color = Muted, fontSize = 14.sp, lineHeight = 19.sp)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                RecipeMetric("Prep", "${recipe.prepMinutes} min", Color(0xFFF8E6EF), Modifier.weight(1f))
-                RecipeMetric("Cook", "${recipe.cookMinutes} min", Color(0xFFE3F1F8), Modifier.weight(1f))
-                RecipeMetric("Yield", recipe.yieldLabel, Color(0xFFE8F3D9), Modifier.weight(1.2f))
+                RecipeMetric("Prep", "${recipe.prepMinutes} min", Color(0xFFF8E6EF),
+                    RecipeMetricIcon.CLOCK, Modifier.weight(1f))
+                RecipeMetric("Cook", "${recipe.cookMinutes} min", Color(0xFFE3F1F8),
+                    RecipeMetricIcon.OVEN, Modifier.weight(1f))
+                RecipeMetric("Yield", recipe.yieldLabel, Color(0xFFE8F3D9),
+                    RecipeMetricIcon.YIELD, Modifier.weight(1.2f))
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Total ${formatRecipeTime(recipe.prepMinutes + recipe.cookMinutes)}",
-                    color = Brown, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Pill("${recipe.nutrition.calories} kcal / serving", Clay)
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    RecipeMetricIconView(RecipeMetricIcon.CLOCK)
+                    Text("Total ${formatRecipeTime(recipe.prepMinutes + recipe.cookMinutes)}",
+                        color = Brown, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Row(Modifier.clip(CircleShape).background(Clay.copy(alpha = .12f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    RecipeMetricIconView(RecipeMetricIcon.CALORIES, Modifier.size(14.dp), Clay)
+                    Text("${recipe.nutrition.calories} kcal / serving", color = Clay,
+                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
             Action("View recipe", { model.openRecipe(index) }, secondary = true)
         }
@@ -519,15 +662,24 @@ private fun RecipeDetail(s: BakeState, model: BakeViewModel, sensor: SensorState
             Text("${recipe.servings} · ${recipe.pan}", color = Muted, fontSize = 13.sp)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            RecipeMetric("Prep", "${recipe.prepMinutes} min", Color(0xFFF8E6EF), Modifier.weight(1f))
-            RecipeMetric("Cook", "${recipe.cookMinutes} min", Color(0xFFE3F1F8), Modifier.weight(1f))
-            RecipeMetric("Yield", recipe.yieldLabel, Color(0xFFE8F3D9), Modifier.weight(1.2f))
+            RecipeMetric("Prep", "${recipe.prepMinutes} min", Color(0xFFF8E6EF),
+                RecipeMetricIcon.CLOCK, Modifier.weight(1f))
+            RecipeMetric("Cook", "${recipe.cookMinutes} min", Color(0xFFE3F1F8),
+                RecipeMetricIcon.OVEN, Modifier.weight(1f))
+            RecipeMetric("Yield", recipe.yieldLabel, Color(0xFFE8F3D9),
+                RecipeMetricIcon.YIELD, Modifier.weight(1.2f))
         }
-        Text("Total time · ${formatRecipeTime(recipe.prepMinutes + recipe.cookMinutes)}",
-            color = Brown, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            RecipeMetricIconView(RecipeMetricIcon.CLOCK)
+            Text("Total time · ${formatRecipeTime(recipe.prepMinutes + recipe.cookMinutes)}",
+                color = Brown, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        }
         Text("Estimated nutrition per serving", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-        Text("${recipe.nutrition.calories} kcal  ·  Protein ${recipe.nutrition.proteinGrams} g  ·  Carbs ${recipe.nutrition.carbsGrams} g  ·  Fat ${recipe.nutrition.fatGrams} g",
-            color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            RecipeMetricIconView(RecipeMetricIcon.CALORIES, color = Clay)
+            Text("${recipe.nutrition.calories} kcal  ·  Protein ${recipe.nutrition.proteinGrams} g  ·  Carbs ${recipe.nutrition.carbsGrams} g  ·  Fat ${recipe.nutrition.fatGrams} g",
+                color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+        }
     }
     Panel {
         Text("Prep checklist", color = Ink, fontWeight = FontWeight.Bold, fontSize = 22.sp)
@@ -545,8 +697,8 @@ private fun RecipeDetail(s: BakeState, model: BakeViewModel, sensor: SensorState
     if (s.detailFromBake) Action("Return to baking", model::closeRecipeDetail)
     else Action("Start baking", model::requestStartRecipe)
     if (s.detailFromBake) Panel {
-        Text("Hands-free voice shortcuts", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Blink both eyes twice quickly to start or stop listening. Say “checklist” or “baking”.",
+        Text("Hands-free controls", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Voice commands are temporarily on hold. Double blink to read the current step aloud or stop reading; long wink to switch between baking and Unwind.",
             color = Muted, fontSize = 14.sp)
         Text(voiceCommands.status, color = if (voiceCommands.listening) Sage else Muted, fontSize = 13.sp)
         CameraPanel(Screen.BAKE, sensor, sensors)
@@ -658,7 +810,8 @@ private fun formatTimer(milliseconds: Long): String {
 
 @Composable
 private fun CameraPanel(screen: Screen, sensor: SensorState, sensors: SmartSpectraController,
-                        setupPreview: Boolean = false, hidden: Boolean = false) {
+                        setupPreview: Boolean = false, hidden: Boolean = false,
+                        previewFillsParent: Boolean = false) {
     val context = LocalContext.current
     var granted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
@@ -674,12 +827,16 @@ private fun CameraPanel(screen: Screen, sensor: SensorState, sensors: SmartSpect
             sensors.attach(view, screen)
             onDispose { sensors.detach(view) }
         }
-        AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth()
-            .height(if (hidden) 1.dp else if (setupPreview) 170.dp else 150.dp)
-            .then(if (hidden) Modifier else Modifier.clip(RoundedCornerShape(14.dp))))
-        if (!hidden && sensor.failed) Action("Retry camera", sensors::retry, secondary = true)
-        if (!hidden && sensor.detectedGesture != null) Pill(sensor.detectedGesture!!)
-        else if (hidden) Unit
+        val previewModifier = when {
+            hidden -> Modifier.size(1.dp).alpha(0f)
+            previewFillsParent -> Modifier.fillMaxSize().clip(RoundedCornerShape(18.dp))
+            else -> Modifier.fillMaxWidth().height(if (setupPreview) 170.dp else 150.dp)
+                .clip(RoundedCornerShape(14.dp))
+        }
+        AndroidView(factory = { view }, modifier = previewModifier)
+        if (!hidden && !previewFillsParent && sensor.failed) Action("Retry camera", sensors::retry, secondary = true)
+        if (!hidden && !previewFillsParent && sensor.detectedGesture != null) Pill(sensor.detectedGesture!!)
+        else if (hidden || previewFillsParent) Unit
         else if (screen == Screen.BAKE) {
             if (sensor.status != "Signal positioned correctly")
                 Text(sensor.status, color = if (sensor.failed) Clay else Muted, fontSize = 12.sp)
@@ -700,57 +857,112 @@ private fun Unwind(s: BakeState, sensor: SensorState, model: BakeViewModel, sens
     }
     val reading = sensor.breathing
     val cameraConfigured = BuildConfig.SMARTSPECTRA_API_KEY.isNotBlank()
-    if (cameraConfigured) CameraPanel(Screen.UNWIND, sensor, sensors,
-        setupPreview = !s.breathingSessionStarted, hidden = s.breathingSessionStarted)
-    else if (!s.breathingSessionStarted) Text("Camera access and a configured SmartSpectra key are needed for live breathing feedback.",
-        color = Muted, fontSize = 13.sp)
     if (!s.breathingSessionStarted) {
-        Text("Take a mindful pause", color = Ink, fontFamily = FontFamily.Serif,
-            fontWeight = FontWeight.Bold, fontSize = 23.sp)
-        Text("Place your phone steadily with your face and upper chest in view. We’ll check the live signal before you begin.",
-            color = Muted, fontSize = 14.sp)
-        Text(unwindSignalMessage(sensor, reading), color = if (reading.quality == BreathingQuality.LOST) Clay else Muted,
-            fontSize = 13.sp)
-        Action("Start session", model::beginBreathing, enabled = reading.quality == BreathingQuality.READY)
-    } else {
-        val phase = breathingGuide(s.breathingElapsedMs)
-        val expansion by animateFloatAsState(
-            targetValue = phase.expansion,
-            animationSpec = tween(200, easing = LinearEasing), label = "Breathing guide"
-        )
-        val measuredLevel = reading.trace.takeLast(60).let { samples ->
-            if (samples.size < 2) .5f else {
-                val low = samples.minOrNull() ?: 0f
-                val high = samples.maxOrNull() ?: 1f
-                ((samples.last() - low) / (high - low).coerceAtLeast(.0001f)).coerceIn(0f, 1f)
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.weight(0.45f).fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFFEDE8E9))) {
+                if (cameraConfigured) {
+                    CameraPanel(Screen.UNWIND, sensor, sensors, setupPreview = true, previewFillsParent = true)
+                } else {
+                    Text("Camera access and a configured SmartSpectra key are needed for live breathing feedback.",
+                        Modifier.align(Alignment.Center).padding(20.dp), color = Muted, fontSize = 14.sp)
+                }
+            }
+            Column(Modifier.weight(0.55f).fillMaxWidth().padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Take a mindful pause", color = Ink, fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.Bold, fontSize = 23.sp)
+                Text("Center your face in the camera view, keep your face and upper chest in frame, and place your phone steadily at eye level. You can begin while the live breathing signal connects.",
+                    color = Muted, fontSize = 14.sp, lineHeight = 20.sp)
+                Text(unwindSignalMessage(sensor, reading),
+                    color = if (reading.quality == BreathingQuality.LOST) Clay else Muted, fontSize = 12.sp)
+                if (sensor.failed) Action("Retry camera", sensors::retry, secondary = true)
+                Spacer(Modifier.weight(1f))
+                Action("Start 3-minute session", model::beginBreathing)
             }
         }
-        val measuredExpansion by animateFloatAsState(
-            targetValue = measuredLevel, animationSpec = tween(350, easing = LinearEasing), label = "Measured breathing"
-        )
-        Text("Follow a comfortable pace. Stop if anything feels uncomfortable.", color = Muted, fontSize = 13.sp)
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center) {
-            Canvas(Modifier.size(148.dp)) {
-                val radius = size.minDimension / 2
-                val currentRadius = radius * (.34f + .44f * expansion)
-                drawCircle(Color(0xFFF2C6D9), radius * .92f, style = Stroke(8.dp.toPx()))
-                drawCircle(Color(0xFFF2C6D9).copy(alpha = .28f), radius * .68f)
-                drawCircle(Color(0xFFEA78AA), currentRadius, style = Stroke(5.dp.toPx()))
-                val feedbackRadius = radius * (.22f + .24f * measuredExpansion)
-                drawCircle(Color(0xFFF4A5C6).copy(alpha = .55f), feedbackRadius)
-                drawCircle(Color(0xFFFFFCF7), feedbackRadius * .56f)
+    } else {
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                BreathingGuideSection(s, Modifier.weight(1f).fillMaxWidth())
+                BreathingMetricsSection(s, sensor, model, Modifier.weight(1f).fillMaxWidth())
+            }
+            if (cameraConfigured) {
+                Box(Modifier.size(1.dp).alpha(0f)) {
+                    CameraPanel(Screen.UNWIND, sensor, sensors, hidden = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreathingGuideSection(s: BakeState, modifier: Modifier = Modifier) {
+    val remainingMs = (BREATHING_SESSION_DURATION_MS - s.breathingElapsedMs).coerceAtLeast(0)
+    val phase = breathingGuide(s.breathingElapsedMs)
+    val expansion by animateFloatAsState(
+        targetValue = phase.expansion,
+        animationSpec = tween(350, easing = LinearEasing), label = "Breathing guide"
+    )
+    val dotIndex = ((s.breathingElapsedMs % 10_000L) / 2_500L).toInt().coerceIn(0, 3)
+
+    Column(modifier.clip(RoundedCornerShape(22.dp))
+        .background(Brush.verticalGradient(listOf(Color(0xFFFFE2EB), Color(0xFFFFF0E3))))
+        .padding(horizontal = 18.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Enjoy a deep breath", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Text("3-minute session · ${formatTimer(remainingMs)} remaining",
+            color = Muted, fontSize = 12.sp)
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val diameter = minOf(maxWidth, maxHeight).coerceAtMost(220.dp)
+            Canvas(Modifier.size(diameter)) {
+                val radius = size.minDimension * .46f
+                val ringWidth = 13.dp.toPx()
+                drawCircle(Color(0xFFF6A9CE), radius, style = Stroke(ringWidth))
+                drawArc(Color(0xFFE950A0), -90f, (phase.progress * 360f).coerceAtLeast(10f),
+                    false, style = Stroke(ringWidth, cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                drawCircle(Color(0xFFFFFCF7), radius * .72f)
+                val orbRadius = radius * (.32f + .16f * expansion)
+                drawCircle(Brush.radialGradient(listOf(Color(0xFFFFA15E), Color(0xFFF26A32))),
+                    orbRadius, center = center)
             }
         }
         Text(if (!s.breathingStarted) "Paused" else if (phase.inhaling) "Breathe in" else "Breathe out",
-            modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-            color = Brown, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+            color = Ink, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(9.dp), modifier = Modifier.padding(top = 5.dp)) {
+            repeat(4) { index ->
+                Box(Modifier.size(8.dp).clip(CircleShape)
+                    .background(if (index == dotIndex) Color(0xFFE950A0) else Color(0xFFD7CED1)))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreathingMetricsSection(s: BakeState, sensor: SensorState, model: BakeViewModel,
+                                    modifier: Modifier = Modifier) {
+    val reading = sensor.breathing
+    Column(modifier.clip(RoundedCornerShape(22.dp)).background(White).border(1.dp, Line, RoundedCornerShape(22.dp))
+        .padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Text("Measured breathing waveform", color = Ink, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        Waveform(reading.trace, false, height = 78.dp)
-        Text(unwindSignalMessage(sensor, reading), color = if (reading.quality == BreathingQuality.LOST) Clay else Muted,
-            fontSize = 12.sp)
-        if (reading.quality == BreathingQuality.READY && reading.rate != null)
-            Text("${reading.rate} breaths/min", color = Sage, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        if (reading.trace.isEmpty()) {
+            Row(Modifier.weight(1f).fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), color = Clay, strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text("Waiting for live breathing data…", color = Muted, fontSize = 13.sp)
+            }
+        } else {
+            Waveform(reading.trace, false, height = 88.dp)
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(unwindSignalMessage(sensor, reading),
+                color = if (reading.quality == BreathingQuality.LOST) Clay else Muted,
+                fontSize = 12.sp, modifier = Modifier.weight(1f))
+            if (reading.quality == BreathingQuality.READY && reading.rate != null)
+                Text("${reading.rate} breaths/min", color = Sage, fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold)
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Action(if (s.breathingStarted) "Pause" else "Resume",
                 if (s.breathingStarted) model::pauseBreathing else model::beginBreathing,

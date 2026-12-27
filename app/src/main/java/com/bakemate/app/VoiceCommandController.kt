@@ -31,12 +31,18 @@ private fun String.hasPhrase(vararg phrases: String): Boolean {
     return phrases.any { " ${normalizedSpeech(it)} " in padded }
 }
 
+private fun String.hasOpenRecipe(recipeName: String): Boolean {
+    val words = split(" ")
+    val openIndex = words.indexOf("open")
+    return openIndex >= 0 && words.drop(openIndex + 1).joinToString(" ").hasPhrase(recipeName)
+}
+
 fun parseVoiceCommand(phrases: List<String>): VoiceCommand? {
     for (raw in phrases) {
         val text = normalizedSpeech(raw)
         if (text.isBlank()) continue
 
-        val recipeIndex = recipes.indexOfFirst { text.hasPhrase(it.name) }
+        val recipeIndex = recipes.indexOfFirst { text.hasOpenRecipe(it.name) }
         if (recipeIndex >= 0) return VoiceCommand(VoiceDestination.RECIPE, recipeIndex)
 
         when {
@@ -46,7 +52,7 @@ fun parseVoiceCommand(phrases: List<String>): VoiceCommand? {
                 return VoiceCommand(VoiceDestination.UNWIND)
             text.hasPhrase("my recipes", "recipes", "recipe list", "browse recipes", "open recipe library") ->
                 return VoiceCommand(VoiceDestination.RECIPES)
-            text.hasPhrase("timers", "timer", "open timer page", "show timers") ->
+            text.hasPhrase("timers", "open timer", "timer page", "timer screen", "show timer") ->
                 return VoiceCommand(VoiceDestination.TIMERS)
             text.hasPhrase("help", "help page", "open help") ->
                 return VoiceCommand(VoiceDestination.HELP)
@@ -59,7 +65,7 @@ fun parseVoiceCommand(phrases: List<String>): VoiceCommand? {
 
 class VoiceCommandController(
     private val context: Context,
-    private val onCommand: (VoiceCommand) -> Unit
+    private val onCommand: (VoiceCommand) -> Boolean
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
@@ -152,8 +158,14 @@ class VoiceCommandController(
 
     private fun dispatch(command: VoiceCommand) {
         commandHandledInSegment = true
-        status = "Opening ${command.destination.spokenLabel}. Still listening…"
-        onCommand(command)
+        status = if (onCommand(command)) {
+            "Opening ${command.destination.spokenLabel}. Still listening…"
+        } else {
+            when (command.destination) {
+                VoiceDestination.RESUME_BAKING -> "No active baking session to resume. Still listening…"
+                else -> "Could not open ${command.destination.spokenLabel}. Still listening…"
+            }
+        }
     }
 
     private fun restartIfNeeded() {

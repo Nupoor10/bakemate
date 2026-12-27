@@ -31,9 +31,24 @@ class MainActivity : ComponentActivity() {
         TimerAlarmReceiver.createChannel(this)
         speech = ReadAloudController(this)
         voiceCommands = VoiceCommandController(this) { command ->
-            when (command) {
-                VoiceCommand.CHECKLIST -> if (model.state.value.screen == Screen.BAKE) model.showIngredients()
-                VoiceCommand.BAKING -> model.resumeBaking()
+            when (command.destination) {
+                VoiceDestination.HOME -> { model.home(); true }
+                VoiceDestination.RECIPES -> { model.recipes(); true }
+                VoiceDestination.TIMERS -> { model.openTimers(false); true }
+                VoiceDestination.HELP -> { model.help(); true }
+                VoiceDestination.UNWIND -> { model.standaloneUnwind(); true }
+                VoiceDestination.RECIPE -> command.recipeIndex?.let {
+                    model.openRecipe(it)
+                    true
+                } ?: false
+                VoiceDestination.RESUME_BAKING -> {
+                    if (model.state.value.sessionPhase == null) false
+                    else {
+                        val sensor = sensors.state.value
+                        model.resumeSession(sensor.calibrated && sensor.tiltReady && !sensor.failed)
+                        true
+                    }
+                }
             }
         }
         sensors = SmartSpectraController(this) { command ->
@@ -42,6 +57,7 @@ class MainActivity : ComponentActivity() {
                 "previous" -> model.previous()
                 "timer" -> model.toggleCurrentStepTimer()
                 "read" -> toggleReadAloud()
+                "toggleBakeUnwind" -> model.toggleBakeUnwind()
                 "voice" -> voiceCommands.toggleWindow()
             }
         }
